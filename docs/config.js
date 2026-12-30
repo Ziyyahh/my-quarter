@@ -1,9 +1,8 @@
-// Paste your own Firebase web config between the braces.
-// Find it in the Firebase console: Project settings, General, Your apps, Config.
-// These values identify your project. They are not passwords, and the database rules do the protecting.
 export const firebaseConfig = {
-  apiKey: "",
-  authDomain: "",
-  projectId: "",
-  appId: ""
+  apiKey: "AIzaSyArvNIpTvvqX26u9Br_A8fSwbWu3y3kQcc",
+  authDomain: "my-quarter.firebaseapp.com",
+  projectId: "my-quarter",
+  storageBucket: "my-quarter.firebasestorage.app",
+  messagingSenderId: "167351343888",
+  appId: "1:167351343888:web:75be5dda2569b44b8fe395"
 };
