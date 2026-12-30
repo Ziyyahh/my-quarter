@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com; object-src 'none'; base-uri 'self'; form-action 'self'">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#c2185b">
+<title>My Quarter</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/192.png">
+<link rel="apple-touch-icon" href="icons/180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="gate"><div>
+  <h1>My Quarter</h1>
+  <p id="gi">Opening…</p>
+  <form id="login" hidden>
+    <label for="em">Email<input type="email" id="em" autocomplete="username" required></label>
+    <label for="pw">Password<input type="password" id="pw" autocomplete="current-password" required></label>
+    <label class="ck"><input type="checkbox" id="keep" checked><span>Keep me signed in on this device</span></label>
+    <button class="go">Sign in</button>
+    <button type="button" class="lk" id="forgot">Forgot your password?</button>
+  </form>
+  <p id="gm" role="status"></p>
+</div></div>
+<div id="app" hidden>
+  <header class="sky"><svg id="sky" aria-hidden="true"></svg><div class="w"><div><h1 id="ht"></h1><p id="hw"></p></div><div class="r"><p id="hn"></p><button id="sb">Settings</button></div></div></header>
+  <nav aria-label="Views"><div class="w" id="tabs"></div></nav>
+  <div class="w" id="st" role="status"></div>
+  <main class="w" id="m"></main>
+</div>
+<dialog id="dlg" aria-labelledby="dh">
+  <h2 id="dh">Settings</h2>
+  <section><p id="who"></p><button id="reset">Email me a password reset link</button> <button id="out">Sign out</button></section>
+  <section><h3>Backup</h3><p class="s">Saves everything, journal included, to a file on this device. Do it about once a month.</p><button id="bk">Download backup</button></section>
+  <section><h3>Load a plan or backup</h3><p class="s">A new plan replaces the schedule and keeps your journal, weights and ticks.</p><button class="pick">Choose file</button></section>
+  <p id="dm" role="status"></p>
+  <button class="go" id="close">Done</button>
+</dialog>
+<input type="file" id="file" accept=".json,application/json" hidden>
+<script type="module" src="app.js"></script>
+</body>
+</html>

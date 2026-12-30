@@ -1,0 +1,316 @@
+import { firebaseConfig } from './config.js';
+import { PROMPTS } from './prompts.js';
+import { initializeApp } from './vendor/firebase-app.js';
+import { initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, setPersistence, signInWithEmailAndPassword, sendPasswordResetEmail, onAuthStateChanged, signOut } from './vendor/firebase-auth.js';
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, memoryLocalCache, collection, doc as ref, setDoc, deleteDoc, onSnapshot, writeBatch, waitForPendingWrites, terminate, clearIndexedDbPersistence } from './vendor/firebase-firestore.js';
+
+const $ = i => document.getElementById(i);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+
+/* ---------- dates ---------- */
+const dt = s => new Date(s + 'T12:00');
+const iso = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+const add = (s, n) => { const d = dt(s); d.setDate(d.getDate() + n); return iso(d); };
+const diff = (a, b) => Math.round((dt(b) - dt(a)) / 864e5);
+const today = () => iso(new Date());
+const f = (s, o) => dt(s).toLocaleDateString('en-CA', o);
+const short = s => f(s, { month: 'short', day: 'numeric' });
+
+/* ---------- state ---------- */
+let S = {}, pend = {}, timers = {}, db = null, uid = null, P = null, A, Z, M1, ALL = [], last = 0;
+let view = 'today', day = today(), week = 0, edit = null, sure = null, later = false;
+const doc = i => S[i] || {}, set = () => doc('settings'), D = s => doc('d-' + s);
+const clamp = s => s < A ? A : s > Z ? Z : s;
+const wk = s => Math.max(0, Math.floor(diff(M1, s) / 7) + 1);
+const wStart = n => n ? add(M1, (n - 1) * 7) : A;
+const wEnd = n => clamp(add(n ? wStart(n) : add(M1, -7), 6));
+const wid = n => 'w-' + wStart(n);
+const hash = t => { let h = 7; for (const c of t) h = (h * 31 + c.charCodeAt(0)) | 0; return 'h' + (h >>> 0).toString(36); };
+const keys = p => Object.keys(S).filter(k => k.startsWith(p)).sort();
+
+function usePlan() {
+  P = S.plan || null; if (!P) return;
+  A = P.start; Z = P.end; M1 = P.firstMonday; ALL = [];
+  for (let s = A; s <= Z; s = add(s, 1)) ALL.push(s);
+  day = clamp(day); last = wk(Z); week = Math.min(week, last);
+}
+
+const events = () => {
+  const e = P.events.map(x => [x.d, x.l]);
+  if (set().test) e.push([set().test, P.test.name + ' test']);
+  if (set().grad) e.push([set().grad, 'Graduation']);
+  return e.sort((a, b) => a[0] < b[0] ? -1 : 1);
+};
+function plan(s) {
+  const t = set().test, prep = t ? s < t : s <= P.test.by;
+  if (t === s) return [{ id: 'ev', k: 'ev', l: P.test.name + ' test', m: 0 }, { id: 'fr', k: 'fr', l: 'French, light review', m: 20 }];
+  return (P.sched[s] || []).filter(i => i.u ? prep : i.a ? !prep : true);
+}
+const items = s => D(s).small ? P.small : plan(s);
+const x = s => D(s).x || {};
+const done = s => items(s).filter(i => x(s)[i.id]).length;
+const mins = s => items(s).reduce((t, i) => t + (i.k === P.focus.k && x(s)[i.id] ? i.m : 0), 0) + (+D(s).fx || 0);
+const steps = k => set()[k] || P[k];
+const prompt = s => D(s).jp || PROMPTS[(((diff('2026-01-01', s) * 7 + (D(s).js || 0)) % PROMPTS.length) + PROMPTS.length) % PROMPTS.length];
+
+/* ---------- saving ---------- */
+function merge(a, b) { const o = { ...a }; for (const k in b) o[k] = b[k] && typeof b[k] === 'object' && !Array.isArray(b[k]) ? merge(o[k] || {}, b[k]) : b[k]; return o; }
+const say = t => { if ($('st').textContent !== t) $('st').textContent = t; };
+const at = id => ref(db, 'users', uid, 'docs', id);
+const oops = e => say(e.code === 'permission-denied' ? 'The database refused that save. Check the rules step in the README.' : 'That didn\'t save. Check your connection and try again.');
+function put(id, patch, quiet) {
+  S[id] = merge(S[id] || {}, patch); pend[id] = merge(pend[id] || {}, patch);
+  if (!quiet) draw();
+  clearTimeout(timers[id]);
+  if (quiet) { say('Saving…'); timers[id] = setTimeout(() => flush(id), 600); } else flush(id);
+}
+function flush(id) {
+  const p = pend[id]; if (!p || !db) return;
+  delete pend[id]; setDoc(at(id), p, { merge: true }).catch(oops);
+}
+const flushAll = () => Object.keys(pend).forEach(flush);
+function del(id) { delete S[id]; delete pend[id]; draw(); deleteDoc(at(id)).catch(oops); }
+addEventListener('pagehide', flushAll);
+document.addEventListener('visibilitychange', () => { if (document.hidden) flushAll(); else if (P) draw(true); });
+
+function listen() {
+  let seen = '', slow = setTimeout(() => { if (!P) needPlan('Your saved data can\'t be reached yet. If you have used this before, check your connection first.'); }, 8000);
+  onSnapshot(collection(db, 'users', uid, 'docs'), { includeMetadataChanges: true }, q => {
+    const n = {}; q.docs.forEach(d => { n[d.id] = d.data(); });
+    for (const i in pend) n[i] = merge(n[i] || {}, pend[i]);
+    const now = JSON.stringify(n);
+    const first = !P;
+    if (now !== seen) { seen = now; S = n; usePlan(); }
+    else if (!P && q.metadata.fromCache) return;
+    if (P) {
+      clearTimeout(slow);
+      if (first) { day = clamp(today()); week = wk(day); $('gate').hidden = true; $('app').hidden = false; draw(); } else if (now === seen) draw(true);
+      say(Object.keys(pend).length ? 'Saving…' : q.metadata.hasPendingWrites || q.metadata.fromCache ? (navigator.onLine ? 'Syncing…' : 'Offline. Saved on this device, and it will sync later.') : 'Saved');
+    } else if (!q.metadata.fromCache) { clearTimeout(slow); needPlan('You\'re signed in. Load your plan file to begin.'); }
+  }, e => {
+    clearTimeout(slow);
+    const t = e.code === 'permission-denied' ? 'Signed in, but the database refused. Paste firestore.rules into the Rules tab and publish it.' : 'The connection to your data stopped. Reload the page.';
+    say(t); $('gm').textContent = t;
+  });
+}
+function needPlan(t) {
+  $('gate').hidden = false; $('app').hidden = true; $('login').hidden = true; $('gi').textContent = t;
+  if (!$('gp')) { $('gi').insertAdjacentHTML('afterend', '<p id="gp" style="margin-top:14px"><button class="go pick">Choose my-plan.json</button> <button id="go2">Sign out</button></p>'); $('go2').onclick = leave; }
+}
+
+/* ---------- plan files and backups ---------- */
+const DATE = /^\d{4}-\d\d-\d\d$/;
+function goodPlan(p) {
+  return p && p.app === 'quarter-plan' && [p.start, p.end, p.firstMonday].every(d => DATE.test(d)) && p.start < p.end && diff(p.start, p.end) < 400
+    && ['weeks', 'events', 'goals', 'notes', 'am', 'pm', 'life', 'small'].every(k => Array.isArray(p[k])) && ['sched', 'focus', 'test', 'weight', 'labels'].every(k => p[k] && typeof p[k] === 'object');
+}
+$('file').onchange = async e => {
+  const file = e.target.files[0]; e.target.value = ''; if (!file) return;
+  const tell = t => { $('dm').textContent = t; $('gm').textContent = t; };
+  try {
+    const j = JSON.parse(await file.text());
+    if (goodPlan(j)) {
+      if (P && !confirm('Replace the current schedule with "' + j.title + '"? Your journal, weights and ticks stay.')) return;
+      day = today(); await quick(setDoc(at('plan'), j)); if (P) { usePlan(); week = wk(clamp(today())); draw(); } tell('Plan loaded.');
+    } else if (j.app === 'quarter-backup' && j.docs && typeof j.docs === 'object' && (!j.docs.plan || goodPlan(j.docs.plan))) {
+      if (!confirm('Restore this backup? Where both have an entry, the backup wins.')) return;
+      const ids = Object.keys(j.docs).filter(i => /^(plan|settings|(d|w|wt|sc|ap)-[\w-]+)$/.test(i));
+      for (let i = 0; i < ids.length; i += 200) { const b = writeBatch(db); ids.slice(i, i + 200).forEach(k => b.set(at(k), j.docs[k])); await quick(b.commit()); }
+      tell('Backup restored.');
+    } else tell('That file isn\'t a plan or a backup from this app.');
+  } catch (err) { tell(err instanceof SyntaxError ? 'That file couldn\'t be read.' : 'That didn\'t load. Check your connection and try again.'); }
+};
+// Offline writes are stored at once but only confirmed online, so don't wait for ever.
+const quick = p => Promise.race([p, new Promise(r => setTimeout(r, 4000))]);
+function backup() {
+  flushAll();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ app: 'quarter-backup', saved: new Date().toISOString(), docs: S }, null, 1)], { type: 'application/json' }));
+  a.download = 'my-quarter-backup-' + today() + '.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+/* ---------- pieces ---------- */
+const MOOD = ['Flat', 'Low', 'Okay', 'Good', 'Alive'];
+const TABS = [['today', 'Today'], ['week', 'Week'], ['plan', 'Plan'], ['journal', 'Journal'], ['progress', 'Progress'], ['jobs', 'Jobs']];
+const ck = (d, k, l, on, m) => `<label class="ck"><input type="checkbox" id="c-${esc(d + k)}" data-c="${esc(d)}|${esc(k)}" ${on ? 'checked' : ''}><span>${esc(l)}</span>${m ? `<b>${esc(m)} min</b>` : ''}</label>`;
+const inp = (d, k, v, ph, t = 'text', more = '') => `<input type="${t}" id="i-${esc(d + k)}" data-f="${esc(d)}|${k}" value="${esc(v)}" placeholder="${esc(ph)}" ${more}>`;
+const three = (s, tick) => {
+  const d = D(s), p = plan(s);
+  const ph = { b: p.some(i => i.k === 'gy') ? 'Gym' : 'Walk outside, 20 minutes', f: p.find(i => i.k !== 'gy' && i.k !== 'rs')?.l || 'Something small, or nothing', l: P.life[Math.max(0, diff(A, s)) % P.life.length] };
+  return [['b', 'Body'], ['f', 'Future'], ['l', 'Life']].map(([k, n]) => `<div class="tk">${tick ? `<input type="checkbox" id="c-3${k}" aria-label="${n} done" data-c="d-${s}|t${k}" ${x(s)['t' + k] ? 'checked' : ''}>` : ''}<label for="i-d-${s}t${k}">${n}</label>${inp('d-' + s, 't' + k, d['t' + k], ph[k])}</div>`).join('');
+};
+const habits = (k, s, t) => edit === k
+  ? `<h3>${t}</h3><p class="s">One step per line.</p><textarea id="ed" rows="8" aria-label="${t} steps">${esc(steps(k).join('\n'))}</textarea><div class="row" style="margin-top:8px"><button class="go" data-a="keep">Save steps</button><button data-a="cancel">Cancel</button></div>`
+  : `<div class="hd"><h3>${t}</h3><button data-a="edit" data-v="${k}">Edit steps</button></div>` + steps(k).map(l => ck('d-' + s, k + hash(l), l, x(s)[k + hash(l)])).join('');
+const write = s => `<section class="box j"><div class="hd"><h3>Journal</h3><button data-a="prompt" data-v="${s}">Different prompt</button></div><blockquote>${esc(prompt(s))}</blockquote><textarea id="i-d-${s}j" data-f="d-${s}|j" aria-label="Journal entry for ${short(s)}" placeholder="A sentence is enough.">${esc(D(s).j)}</textarea></section>`;
+const rm = k => `<button data-a="del" data-v="${esc(k)}">${sure === k ? 'Tap again to delete' : 'Delete'}</button>`;
+
+/* ---------- views ---------- */
+const V = {
+  today() {
+    const s = day, d = D(s), e = events().filter(v => v[0] === s).map(v => v[1]), n = add(s, 1);
+    return `<div class="top"><h2>${f(s, { weekday: 'long', month: 'long', day: 'numeric' })}</h2><button data-a="day" data-v="-1" aria-label="Previous day" ${s === A ? 'disabled' : ''}>←</button>${s !== clamp(today()) ? '<button data-a="now">Today</button>' : ''}<button data-a="day" data-v="1" aria-label="Next day" ${s === Z ? 'disabled' : ''}>→</button></div>
+${today() > Z ? '<p class="note">This plan has finished. Load the next one from Settings when you\'re ready.</p>' : ''}${e.length ? `<p class="note">${e.map(esc).join(' · ')}</p>` : ''}
+<div class="cols"><div class="stack"><section class="box">${habits('am', s, 'Morning')}<p class="s" style="margin-top:8px">Open this after your 30 phone-free minutes, not before.</p></section></div>
+<div class="stack"><section class="box pl"><h3>Today's three</h3>${three(s, 1)}</section>
+<section class="box pl"><div class="hd"><h3>${d.small ? 'Small day' : 'Sessions'}</h3><button data-a="small">${d.small ? 'Back to full day' : 'Make it a small day'}</button></div>${d.small ? '<p class="s">Low energy still counts. This is the whole list.</p>' : ''}${items(s).map(i => ck('d-' + s, i.id, i.l, x(s)[i.id], i.m)).join('')}
+<div class="tk"><label style="width:auto;flex:1" for="i-d-${s}fx">Extra ${esc(P.focus.name)} minutes</label><span style="width:88px">${inp('d-' + s, 'fx', d.fx, '0', 'number', 'min="0" max="600" inputmode="numeric"')}</span></div><p class="s">Scrolling opens after the future block is done.</p></section></div>
+<div class="stack"><section class="box">${habits('pm', s, 'Evening')}${n <= Z ? `<h3 style="margin:16px 0 4px">Tomorrow's three</h3>${three(n)}` : ''}</section>
+<section class="box pl"><h3>How did today feel?</h3><div class="mood" style="margin-bottom:0">${MOOD.map((m, i) => `<button data-a="mood" data-v="${i + 1}" aria-pressed="${d.mood === i + 1}">${m}</button>`).join('')}</div></section>${write(s)}</div></div>`;
+  },
+  week() {
+    const n = week, w = P.weeks[n] || { t: 'Week ' + n, s: '', tasks: [] }, id = wid(n), d = doc(id), c = d.x || {}, t = d.t || {};
+    return `<div class="top"><h2>${esc(w.t)}</h2><button data-a="wk" data-v="-1" aria-label="Previous week" ${n ? '' : 'disabled'}>←</button><button data-a="wk" data-v="1" aria-label="Next week" ${n < last ? '' : 'disabled'}>→</button></div><p style="margin:-8px 0 18px">${n ? 'Week ' + n + ', ' : ''}${short(wStart(n))} to ${short(wEnd(n))}. ${esc(w.s)}</p>
+<div class="cols"><section class="box"><h3>This week's tasks</h3>${w.tasks.map((l, i) => ck(id, 'p' + i, l, c['p' + i])).join('')}${Object.keys(t).filter(k => t[k]).map(k => `<div class="tk"><div style="flex:1">${ck(id, k, t[k], c[k])}</div><button data-a="rmt" data-v="${esc(k)}" aria-label="Remove ${esc(t[k])}">Remove</button></div>`).join('')}
+<form id="ft" class="row" style="margin-top:12px"><label for="nt">Add your own<input type="text" id="nt" maxlength="140"></label><button class="go">Add</button></form></section>
+<section class="days">${ALL.filter(s => wk(s) === n).map(s => { const p = items(s); return `<button data-a="open" data-v="${s}" class="${s === today() ? 'now' : ''}"><b>${f(s, { weekday: 'short', day: 'numeric' })}</b><span>${p.map(i => i.k === 'ev' ? i.l : P.labels[i.k] || i.l).filter((v, i, a) => a.indexOf(v) === i).map(esc).join(', ')}</span><i>${done(s)}/${p.length}</i></button>`; }).join('')}</section>
+<section class="box pl"><h3>Sunday review</h3>${[['r1', 'When did I feel most like myself?'], ['r2', 'What drained me?'], ['r3', 'What one thing changes next week?']].map(([k, l]) => `<label for="i-${id}${k}" class="s">${l}</label><textarea id="i-${id}${k}" data-f="${id}|${k}">${esc(d[k])}</textarea>`).join('')}</section></div>`;
+  },
+  plan() {
+    return `<div class="top"><h2>What this quarter is for</h2></div><div class="goals">${P.goals.map(g => `<div><strong>${esc(g.h)}</strong>${esc(g.t)}</div>`).join('')}</div>
+<section class="sec wks"><h2>Week by week</h2>${P.weeks.map((w, n) => { const c = doc(wid(n)).x || {}; return `<button data-a="gow" data-v="${n}" class="${n === wk(clamp(today())) ? 'now' : ''}"><span>${short(wStart(n))}</span><span><b>${esc(w.t)}</b>${esc(w.s)}</span><span style="text-align:right">${w.tasks.filter((_, i) => c['p' + i]).length}/${w.tasks.length}</span></button>`; }).join('')}</section>
+<div class="cols sec"><section class="box pl"><h3>Dates</h3><dl>${events().map(e => `<div><dt>${short(e[0])}</dt><dd>${esc(e[1])}</dd></div>`).join('')}</dl><div class="row" style="margin-top:12px"><label for="i-settingstest">${esc(P.test.name)} date${inp('settings', 'test', set().test, '', 'date', `min="${A}" max="${Z}"`)}</label><label for="i-settingsgrad">Graduation date${inp('settings', 'grad', set().grad, '', 'date', `min="${A}" max="${Z}"`)}</label></div><p class="s" style="margin-top:8px">${esc(P.test.name)} sessions stop once the test date passes.</p></section>
+${P.notes.map(b => `<section class="box pl"><h3>${esc(b.h)}</h3><ul>${b.items.map(i => `<li>${esc(i)}</li>`).join('')}</ul></section>`).join('')}</div>`;
+  },
+  journal() {
+    const s = day, past = keys('d-').filter(k => S[k].j?.trim() && k !== 'd-' + s).reverse();
+    return `<div class="top"><h2>${past.length ? 'Your journal' : 'Your first page'}</h2>${s !== clamp(today()) ? '<button data-a="now">Today</button>' : ''}</div><p style="margin:-8px 0 12px">${f(s, { weekday: 'long', month: 'long', day: 'numeric' })}</p>${write(s)}
+${past.length ? `<section class="sec"><h2>Earlier pages</h2><input type="search" id="q" placeholder="Search your pages" aria-label="Search your pages">${past.map(k => `<article class="en"><b>${f(k.slice(2), { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}${S[k].mood ? ', ' + MOOD[S[k].mood - 1].toLowerCase() : ''}</b><p class="s">${esc(S[k].jp || prompt(k.slice(2)))}</p><p>${esc(S[k].j)}</p>${k.slice(2) >= A && k.slice(2) <= Z ? `<button data-a="page" data-v="${k.slice(2)}">Edit</button>` : ''}</article>`).join('')}<p id="none" hidden>No pages match that.</p></section>` : ''}`;
+  },
+  progress() {
+    const wt = keys('wt-'), sc = keys('sc-'), fh = ALL.reduce((t, s) => t + mins(s), 0) / 60, up = ALL.filter(s => Object.values(x(s)).some(Boolean)).length;
+    const sk = ALL.filter(s => x(s).sk && !D(s).small).length, skT = ALL.filter(s => plan(s).some(i => i.k === 'sk')).length, pages = keys('d-').filter(k => S[k].j?.trim()).length, ap = keys('ap-').filter(k => S[k].st !== 'Saved').length;
+    const st = (v, l, p) => `<section class="box"><p class="fig">${v}</p><p style="margin:4px 0 10px">${l}</p>${p == null ? '' : `<div class="bar"><i style="width:${Math.min(100, p || 0)}%"></i></div>`}</section>`;
+    const low = ALL.filter(s => s <= today()).slice(-14).filter(s => D(s).mood && D(s).mood <= 2).length;
+    return `<div class="top"><h2>${up ? `You showed up on ${up} day${up > 1 ? 's' : ''}` : 'Your first tick starts this page'}</h2></div>
+<div class="cols">${st(fh.toFixed(1) + ' h', `${esc(P.focus.name)}, of ${esc(P.focus.hours)} planned`, fh / P.focus.hours * 100)}${st(sk, `${esc(P.labels.sk)} blocks, of ${skT} planned`, sk / skT * 100)}${st(pages, 'journal pages')}${st(ap, 'applications sent')}</div>
+<section class="sec"><h2>${wt.length ? `${esc(S[wt.at(-1)].kg)} kg at the last weigh-in` : 'Weight'}</h2><svg id="wc" role="img" aria-label="Weight against the planned line"></svg><form id="fw" class="row"><label for="wd">Date<input type="date" id="wd" value="${clamp(today())}" min="${A}" max="${Z}" required></label><label for="wv">Weight in kg<input type="number" id="wv" step="0.05" min="30" max="250" inputmode="decimal" required></label><button class="go">Log weight</button></form><p class="s" style="margin-top:8px">Mondays only. One reading moves around with water, so watch the trend over a few weeks.</p>${wt.slice(-6).reverse().map(k => `<div class="li"><div><b>${esc(S[k].kg)} kg</b> ${short(k.slice(3))}</div>${rm(k)}</div>`).join('')}</section>
+<section class="sec"><h2>${esc(P.test.name)} scores</h2><p>${esc(P.test.note)}</p>${sc.slice().reverse().map(k => `<div class="li"><div><b>${short(k.slice(3, 13))}</b> Listening ${esc(S[k].l)}, reading ${esc(S[k].r)}, writing ${esc(S[k].w)}, speaking ${esc(S[k].s)}</div>${rm(k)}</div>`).join('')}<form id="fc" class="row" style="margin-top:10px">${[['l', 'Listening'], ['r', 'Reading'], ['w', 'Writing'], ['s', 'Speaking']].map(([k, l]) => `<label for="cp${k}">${l}<input type="number" id="cp${k}" min="1" max="12" required inputmode="numeric"></label>`).join('')}<button class="go">Log scores</button></form></section>
+<section class="sec"><h2>How the days felt</h2><p style="margin-bottom:10px">Dark is flat, yellow is alive. Tap a day to open it.</p><div class="strip">${ALL.map(s => `<button class="m${+D(s).mood || 0}" data-a="open" data-v="${s}" aria-label="${short(s)}${D(s).mood ? ', ' + MOOD[D(s).mood - 1] : ''}">${dt(s).getDate()}</button>`).join('')}</div>${low >= 7 ? '<p class="note" style="margin-top:16px">A lot of the last two weeks felt flat. That is worth taking to a doctor or campus counsellor, and you can show them this page.</p>' : ''}</section>`;
+  },
+  jobs() {
+    const a = keys('ap-').sort((p, q) => S[q].d < S[p].d ? -1 : 1), T = ['Saved', 'Applied', 'Interview', 'Offer', 'Closed'];
+    return `<div class="top"><h2>${a.length ? `${a.length} job${a.length > 1 ? 's' : ''} on the list` : 'No jobs on the list yet'}</h2></div><form id="fa" class="row"><label for="ac">Company<input type="text" id="ac" maxlength="80" required></label><label for="ar">Role<input type="text" id="ar" maxlength="100" required></label><label for="as">Status<select id="as">${T.map(t => `<option>${t}</option>`).join('')}</select></label><button class="go">Add job</button></form><p class="s" style="margin:8px 0 18px">${esc(P.jobNote)}</p>
+${a.map(k => `<div class="li"><div><b>${esc(S[k].c)}</b><br>${esc(S[k].r)} <small>added ${short(S[k].d)}</small></div><select id="s-${esc(k)}" data-s="${esc(k)}" aria-label="Status for ${esc(S[k].c)}">${T.map(t => `<option ${t === S[k].st ? 'selected' : ''}>${t}</option>`).join('')}</select>${rm(k)}</div>`).join('')}`;
+  }
+};
+
+/* ---------- drawing ---------- */
+function sky() {
+  const v = $('sky'), w = v.clientWidth, h = v.clientHeight; if (!w || !P) return;
+  const n = wk(clamp(today())), X = i => w * (.06 + .88 * i / last), Y = i => h - 52 - h * .24 * Math.sin(Math.PI * (.06 + .44 * i / last));
+  v.innerHTML = `<circle cx="${X(n)}" cy="${Y(n)}" r="44" fill="#ffe08a" opacity=".35"/><circle cx="${X(n)}" cy="${Y(n)}" r="27" fill="#fff0b8"/>${P.weeks.map((_, i) => i === n ? '' : `<circle cx="${X(i)}" cy="${Y(i)}" r="${i < n ? 5 : 4}" fill="${i < n ? '#fff0b8' : '#fff'}"/>`).join('')}<path d="M0 ${h - 34}Q${w * .2} ${h - 62} ${w * .45} ${h - 32}T${w} ${h - 44}V${h}H0Z" fill="#a3164f"/><path d="M0 ${h - 12}Q${w * .3} ${h - 42} ${w * .62} ${h - 18}T${w} ${h - 26}V${h}H0Z" fill="#5a0f35"/>`;
+  $('ht').textContent = P.title; $('hw').textContent = n ? `Week ${n} of ${last}` : 'Set-up week';
+  const e = events().find(v => v[0] >= today()), g = e && diff(today(), e[0]);
+  $('hn').textContent = e ? (g ? `${g} day${g > 1 ? 's' : ''} to ` : 'Today: ') + e[1].split(',')[0] : '';
+}
+function chart() {
+  const v = $('wc'); if (!v) return;
+  const W = P.weight, w = v.clientWidth, h = 240, k = keys('wt-').map(i => [i.slice(3), +S[i].kg]).filter(p => p[0] >= A && p[0] <= Z), ys = [...k.map(p => p[1]), W.from, W.to];
+  const lo = Math.floor(Math.min(...ys) - .5), hi = Math.ceil(Math.max(...ys) + .5), X = s => 38 + (w - 54) * diff(A, s) / diff(A, Z), Y = y => 12 + (h - 44) * (hi - y) / (hi - lo), st = Math.max(2, Math.ceil((hi - lo) / 5));
+  let g = '';
+  for (let y = lo; y <= hi; y += st) g += `<line x1="38" x2="${w - 16}" y1="${Y(y)}" y2="${Y(y)}" stroke="var(--line)"/><text x="30" y="${Y(y) + 5}" text-anchor="end" font-size="13" fill="var(--mid)">${y}</text>`;
+  for (const s of ALL.filter(s => s.endsWith('-01'))) g += `<text x="${Math.min(X(s), w - 50)}" y="${h - 8}" font-size="13" fill="var(--mid)">${short(s)}</text>`;
+  g += `<line x1="${X(W.fromDate)}" y1="${Y(W.from)}" x2="${X(W.toDate)}" y2="${Y(W.to)}" stroke="var(--hot)" stroke-width="2" stroke-dasharray="5 6"/>`;
+  if (k.length > 1) g += `<path d="${k.map((p, i) => (i ? 'L' : 'M') + X(p[0]) + ' ' + Y(p[1])).join('')}" fill="none" stroke="var(--acc)" stroke-width="3"/>`;
+  v.innerHTML = g + k.map(p => `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="5" fill="var(--acc)"/>`).join('');
+}
+function draw(soft) {
+  if (!P) return;
+  const a = document.activeElement, m = $('m');
+  if (soft && m.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName) && a.type !== 'checkbox') { later = true; return; }
+  later = false;
+  const id = a?.id, keep = {};
+  m.querySelectorAll('form input,form select,#ed,#q').forEach(e => { if (e.id) keep[e.id] = e.value; });
+  $('tabs').innerHTML = TABS.map(t => `<button data-a="tab" data-v="${t[0]}" ${view === t[0] ? 'aria-current="page"' : ''}>${t[1]}</button>`).join('');
+  m.innerHTML = V[view]();
+  for (const i in keep) if ($(i)) $(i).value = keep[i];
+  if ($('q')) find();
+  if (id && $(id) && $(id) !== document.activeElement) $(id).focus({ preventScroll: true });
+  sky(); chart();
+}
+function find() { const q = $('q').value.trim().toLowerCase(); let n = 0; document.querySelectorAll('.en').forEach(e => { e.hidden = q && !e.textContent.toLowerCase().includes(q); if (!e.hidden) n++; }); $('none').hidden = !!n; }
+function go(v) { flushAll(); view = v; edit = sure = null; if (location.hash !== '#' + v) history.replaceState(null, '', '#' + v); draw(); scrollTo(0, Math.min(scrollY, $('sky').clientHeight)); }
+
+/* ---------- actions ---------- */
+const H = {
+  tab(v) { if (v === 'today' || v === 'journal') day = clamp(today()); if (v === 'week') week = wk(clamp(today())); go(v); },
+  day(v) { flushAll(); day = clamp(add(day, +v)); edit = null; draw(); }, now() { day = clamp(today()); draw(); },
+  open(v) { day = v; go('today'); }, page(v) { day = v; go('journal'); scrollTo(0, 0); },
+  wk(v) { week = Math.max(0, Math.min(last, week + +v)); draw(); }, gow(v) { week = +v; go('week'); },
+  small() { put('d-' + day, { small: !D(day).small }); }, mood(v) { put('d-' + day, { mood: D(day).mood === +v ? 0 : +v }); },
+  prompt(s) { const n = (D(s).js || 0) + 1; delete doc('d-' + s).jp; S['d-' + s] = { ...D(s), js: n, jp: '' }; put('d-' + s, { js: n, jp: D(s).j ? prompt(s) : '' }); },
+  edit(v) { edit = v; draw(); $('ed').focus(); }, cancel() { edit = null; draw(); },
+  keep() { const l = [...new Set($('ed').value.split('\n').map(t => t.trim().slice(0, 140)).filter(Boolean))].slice(0, 20), k = edit; edit = null; put('settings', { [k]: l }); },
+  rmt(v) { put(wid(week), { t: { [v]: '' } }); }, del(v) { if (sure === v) { sure = null; del(v); } else { sure = v; draw(); } }
+};
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-a]'); if (b) H[b.dataset.a](b.dataset.v);
+  if (e.target.closest('.pick')) $('file').click();
+});
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t.dataset.c) { const [d, k] = t.dataset.c.split('|'); put(d, { x: { [k]: t.checked } }); }
+  else if (t.dataset.s) put(t.dataset.s, { st: t.value });
+  else if (t.type === 'date' && t.dataset.f) { const [d, k] = t.dataset.f.split('|'); put(d, { [k]: t.value }); }
+});
+document.addEventListener('input', e => {
+  const t = e.target; if (t.id === 'q') return find();
+  if (!t.dataset.f || t.type === 'date') return;
+  const [d, k] = t.dataset.f.split('|'), patch = { [k]: t.type === 'number' ? Math.max(0, Math.min(600, +t.value || 0)) : t.value.slice(0, 20000) };
+  if (k === 'j') patch.jp = prompt(d.slice(2));
+  put(d, patch, true);
+});
+document.addEventListener('focusout', () => setTimeout(() => { if (later) draw(true); }, 50));
+$('m').addEventListener('submit', e => {
+  e.preventDefault(); const i = e.target.id, v = k => $(k).value.trim(), n = Date.now().toString(36); let id, d;
+  if (i === 'ft') { if (!v('nt')) return; id = wid(week); d = { t: { ['t' + n]: v('nt') } }; }
+  if (i === 'fw') { id = 'wt-' + v('wd'); d = { kg: +v('wv') }; }
+  if (i === 'fc') { id = 'sc-' + today() + '-' + n; d = { l: +v('cpl'), r: +v('cpr'), w: +v('cpw'), s: +v('cps') }; }
+  if (i === 'fa') { id = 'ap-' + n; d = { c: v('ac'), r: v('ar'), st: v('as'), d: today() }; }
+  e.target.querySelectorAll('input:not([type=date])').forEach(k => { k.value = ''; }); put(id, d);
+});
+addEventListener('hashchange', () => { const v = location.hash.slice(1); if (P && V[v] && v !== view) go(v); });
+new ResizeObserver(() => { sky(); chart(); }).observe($('sky'));
+
+/* ---------- signing in ---------- */
+const WHY = { 'auth/wrong-password': 'That email and password don\'t match.', 'auth/user-not-found': 'That email and password don\'t match.', 'auth/invalid-credential': 'That email and password don\'t match.', 'auth/invalid-email': 'That email doesn\'t look right.', 'auth/user-disabled': 'This account is turned off in Firebase.', 'auth/too-many-requests': 'Too many tries. Wait a few minutes, or reset your password.', 'auth/network-request-failed': 'Can\'t reach the sign-in service. Check your connection.', 'auth/operation-not-allowed': 'Email sign-in isn\'t turned on yet in Firebase.' };
+const why = e => WHY[e.code] || 'Sign-in didn\'t work (' + (e.code || 'unknown') + '). Check config.js and the README.';
+let auth;
+async function leave() {
+  flushAll();
+  if (db) {
+    const ok = await Promise.race([waitForPendingWrites(db).then(() => true, () => false), new Promise(r => setTimeout(() => r(false), 4000))]);
+    if (!ok && !confirm('Some changes haven\'t reached the cloud yet. Sign out and lose them?')) return;
+    try { await terminate(db); await clearIndexedDbPersistence(db); } catch { /* another tab still has it open */ }
+  }
+  db = null; await signOut(auth); location.reload();
+}
+$('sb').onclick = () => { $('dm').textContent = ''; $('dlg').showModal(); };
+$('close').onclick = () => $('dlg').close();
+$('out').onclick = leave; $('bk').onclick = backup;
+$('reset').onclick = () => sendPasswordResetEmail(auth, auth.currentUser.email).then(() => { $('dm').textContent = 'Reset link sent. Check your spam folder too.'; }, e => { $('dm').textContent = why(e); });
+$('forgot').onclick = () => {
+  if (!$('em').value) { $('gm').textContent = 'Type your email first, then tap this again.'; return; }
+  sendPasswordResetEmail(auth, $('em').value.trim()).then(() => { $('gm').textContent = 'If that account exists, a reset link is on its way.'; }, e => { $('gm').textContent = why(e); });
+};
+$('login').onsubmit = async e => {
+  e.preventDefault(); $('gm').textContent = 'Signing in…'; const keep = $('keep').checked;
+  try { localStorage.setItem('keep', keep ? '1' : '0'); } catch { /* storage blocked */ }
+  try { await setPersistence(auth, keep ? indexedDBLocalPersistence : browserSessionPersistence); await signInWithEmailAndPassword(auth, $('em').value.trim(), $('pw').value); $('pw').value = ''; $('gm').textContent = ''; } catch (err) { $('gm').textContent = why(err); }
+};
+if (V[location.hash.slice(1)]) view = location.hash.slice(1);
+if (!firebaseConfig.apiKey || !firebaseConfig.projectId) $('gi').textContent = 'Almost there. Paste your Firebase config into docs/config.js, as step 2 of the README shows.';
+else {
+  const app = initializeApp(firebaseConfig);
+  auth = initializeAuth(app, { persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence] });
+  onAuthStateChanged(auth, u => {
+    if (!u) { if (db) return location.reload(); $('gi').textContent = 'Sign in to open your days.'; $('login').hidden = false; return; }
+    if (db) return;
+    uid = u.uid; $('who').textContent = 'Signed in as ' + u.email; $('login').hidden = true; $('gi').textContent = 'Opening your days…';
+    let keep = true; try { keep = localStorage.getItem('keep') !== '0'; } catch { keep = false; }
+    db = initializeFirestore(app, { localCache: keep ? persistentLocalCache({ tabManager: persistentMultipleTabManager() }) : memoryLocalCache() });
+    listen();
+  });
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
